@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rifflab-v1';
+const CACHE_NAME = 'rifflab-v2';
 const ASSETS = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (event) => {

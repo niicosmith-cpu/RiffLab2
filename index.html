@@ -1364,11 +1364,190 @@
     // =========================================================================
     // 4. AUDIO PLAYBACK (AudioBufferSourceNode)
     // =========================================================================
+    const WSOLA_WIN = 2048;
+    const WSOLA_HALF = 1024;
+    const WSOLA_SEARCH = 512;
+    const WSOLA_HANN = new Float32Array(WSOLA_WIN);
+    for (let i = 0; i < WSOLA_WIN; i++) {
+      WSOLA_HANN[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / WSOLA_WIN));
+    }
+
+    let playheadSongTime = 0;
+    let playheadCtxTime = 0;
+
+    function createWsolaPlayer(buffer, startSec, getRate, onClock) {
+      const sr = buffer.sampleRate;
+      const ctxSr = audioCtx.sampleRate;
+      const srRatio = sr / ctxSr;
+      const sameSr = Math.abs(srRatio - 1.0) < 0.0005;
+      const srcHalf = WSOLA_HALF * srRatio;
+      const srcWin = Math.ceil(WSOLA_WIN * srRatio) + 2;
+      const srcCmp = Math.max(64, Math.floor(srcHalf));
+      const bufL = buffer.getChannelData(0);
+      const bufR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : bufL;
+      const len = bufL.length;
+      const isStereo = bufL !== bufR;
+      const node = audioCtx.createScriptProcessor(2048, 1, 2);
+      const startSample = Math.max(0, Math.min(len - 1, Math.round(startSec * sr)));
+
+      let readPos = startSample;
+      let natPos = startSample + srcHalf;
+      let isFirstHop = true;
+      let prevWasBypass = false;
+
+      const tailL = new Float32Array(WSOLA_HALF);
+      const tailR = new Float32Array(WSOLA_HALF);
+      const hopL = new Float32Array(WSOLA_HALF);
+      const hopR = new Float32Array(WSOLA_HALF);
+      let hopCursor = WSOLA_HALF;
+
+      function sampleAt(arr, pos) {
+        if (pos < 0 || pos >= len) return 0;
+        const i0 = Math.floor(pos);
+        const i1 = i0 + 1 < len ? i0 + 1 : i0;
+        const f = pos - i0;
+        return arr[i0] + (arr[i1] - arr[i0]) * f;
+      }
+
+      function findBestOffset(nominal) {
+        const maxValid = Math.max(0, len - srcWin);
+        const minOff = Math.max(0, nominal - WSOLA_SEARCH);
+        const maxOff = Math.min(maxValid, nominal + WSOLA_SEARCH);
+        const nBase = Math.floor(natPos);
+        if (maxOff <= minOff || nBase < 0 || nBase + srcCmp >= len) {
+          return Math.max(0, Math.min(maxValid, nominal));
+        }
+        let refEnergy = 0;
+        for (let i = 0; i < srcCmp; i += 4) {
+          const ri = nBase + i;
+          const v = isStereo ? 0.5 * (bufL[ri] + bufR[ri]) : bufL[ri];
+          refEnergy += v * v;
+        }
+        if (refEnergy < 1e-6) return Math.max(0, Math.min(maxValid, nominal));
+
+        let bestOff = Math.max(minOff, Math.min(maxOff, nominal));
+        let bestScore = -1e30;
+        for (let off = minOff; off <= maxOff; off += 8) {
+          let corr = 0, energy = 1e-9;
+          for (let i = 0; i < srcCmp; i += 8) {
+            const ri = nBase + i, ci = off + i;
+            const rv = isStereo ? 0.5 * (bufL[ri] + bufR[ri]) : bufL[ri];
+            const cv = isStereo ? 0.5 * (bufL[ci] + bufR[ci]) : bufL[ci];
+            corr += rv * cv; energy += cv * cv;
+          }
+          const score = corr / Math.sqrt(energy);
+          if (score > bestScore) { bestScore = score; bestOff = off; }
+        }
+        const fineMin = Math.max(minOff, bestOff - 8);
+        const fineMax = Math.min(maxOff, bestOff + 8);
+        for (let off = fineMin; off <= fineMax; off += 1) {
+          let corr = 0, energy = 1e-9;
+          for (let i = 0; i < srcCmp; i += 4) {
+            const ri = nBase + i, ci = off + i;
+            const rv = isStereo ? 0.5 * (bufL[ri] + bufR[ri]) : bufL[ri];
+            const cv = isStereo ? 0.5 * (bufL[ci] + bufR[ci]) : bufL[ci];
+            corr += rv * cv; energy += cv * cv;
+          }
+          const score = corr / Math.sqrt(energy);
+          if (score > bestScore) { bestScore = score; bestOff = off; }
+        }
+        return bestOff;
+      }
+
+      function fillHop() {
+        const rate = Math.max(0.25, Math.min(2.0, getRate()));
+        if (readPos >= len) { hopL.fill(0); hopR.fill(0); hopCursor = 0; return; }
+        const noStretch = Math.abs(rate - 1.0) < 0.002;
+        const fastBypass = sameSr && noStretch;
+
+        if (isFirstHop) {
+          isFirstHop = false;
+          const idx0 = Math.max(0, readPos);
+          for (let k = 0; k < WSOLA_HALF; k++) {
+            const fade = k < 32 ? k / 32 : 1;
+            const p = sameSr ? Math.floor(idx0) + k : idx0 + k * srRatio;
+            const pt = sameSr ? Math.floor(idx0) + WSOLA_HALF + k : idx0 + srcHalf + k * srRatio;
+            hopL[k] = (sameSr ? (p < len ? bufL[p] : 0) : sampleAt(bufL, p)) * fade;
+            hopR[k] = (sameSr ? (p < len ? bufR[p] : 0) : sampleAt(bufR, p)) * fade;
+            tailL[k] = sameSr ? (pt < len ? bufL[pt] : 0) : sampleAt(bufL, pt);
+            tailR[k] = sameSr ? (pt < len ? bufR[pt] : 0) : sampleAt(bufR, pt);
+          }
+          natPos = (sameSr ? Math.floor(idx0) : idx0) + srcHalf;
+          readPos += srcHalf * rate;
+          prevWasBypass = fastBypass;
+          hopCursor = 0;
+          return;
+        }
+        if (fastBypass && prevWasBypass) {
+          const idx0 = Math.max(0, Math.floor(readPos));
+          for (let k = 0; k < WSOLA_HALF; k++) {
+            const s = idx0 + k;
+            hopL[k] = s < len ? bufL[s] : 0;
+            hopR[k] = s < len ? bufR[s] : 0;
+            const st = idx0 + WSOLA_HALF + k;
+            tailL[k] = st < len ? bufL[st] : 0;
+            tailR[k] = st < len ? bufR[st] : 0;
+          }
+          natPos = idx0 + WSOLA_HALF;
+          readPos += WSOLA_HALF;
+          hopCursor = 0;
+          return;
+        }
+
+        const nominal = Math.max(0, Math.round(readPos));
+        const bestOff = noStretch
+          ? (sameSr ? Math.floor(natPos) : natPos)
+          : findBestOffset(nominal);
+        for (let k = 0; k < WSOLA_HALF; k++) {
+          const wIn = WSOLA_HANN[k], wOut = WSOLA_HANN[WSOLA_HALF + k];
+          const p = sameSr ? bestOff + k : bestOff + k * srRatio;
+          const pt = sameSr ? bestOff + WSOLA_HALF + k : bestOff + srcHalf + k * srRatio;
+          const inL = sameSr ? (p >= 0 && p < len ? bufL[p] : 0) : sampleAt(bufL, p);
+          const inR = sameSr ? (p >= 0 && p < len ? bufR[p] : 0) : sampleAt(bufR, p);
+          hopL[k] = tailL[k] * wOut + inL * wIn;
+          hopR[k] = tailR[k] * wOut + inR * wIn;
+          tailL[k] = sameSr ? (pt >= 0 && pt < len ? bufL[pt] : 0) : sampleAt(bufL, pt);
+          tailR[k] = sameSr ? (pt >= 0 && pt < len ? bufR[pt] : 0) : sampleAt(bufR, pt);
+        }
+        natPos = bestOff + srcHalf;
+        readPos = noStretch ? natPos : (readPos + srcHalf * rate);
+        prevWasBypass = fastBypass;
+        hopCursor = 0;
+      }
+
+      let active = true;
+      node.onaudioprocess = (ev) => {
+        const outL = ev.outputBuffer.getChannelData(0);
+        const outR = ev.outputBuffer.getChannelData(1);
+        const n = outL.length;
+        if (!active) { outL.fill(0); outR.fill(0); return; }
+        if (onClock) onClock(Math.min(len / sr, readPos / sr));
+        let outIdx = 0;
+        while (outIdx < n) {
+          if (hopCursor >= WSOLA_HALF) fillHop();
+          const take = Math.min(WSOLA_HALF - hopCursor, n - outIdx);
+          for (let k = 0; k < take; k++) {
+            outL[outIdx + k] = hopL[hopCursor + k];
+            outR[outIdx + k] = hopR[hopCursor + k];
+          }
+          hopCursor += take; outIdx += take;
+        }
+      };
+
+      return {
+        node,
+        connect(dest) { node.connect(dest); },
+        disconnect() { try { node.disconnect(); } catch (_) {} },
+        stop() { active = false; node.onaudioprocess = null; },
+        syncClock() { if (onClock) onClock(Math.min(len / sr, readPos / sr)); },
+        onended: null,
+      };
+    }
+
     function getCurrentTime() {
       if (!state.isPlaying || !audioCtx) return state.startOffset;
-      const elapsed = (audioCtx.currentTime - state.startedAtCtx) * state.playbackRate;
-      const t = state.startOffset + elapsed;
-      return Math.max(0, Math.min(state.duration, t));
+      const elapsed = (audioCtx.currentTime - playheadCtxTime) * state.playbackRate;
+      return Math.max(0, Math.min(state.duration, playheadSongTime + elapsed));
     }
 
     function stopSources() {
@@ -1380,24 +1559,22 @@
       if (!buffer1) return;
       ensureAudioCtx();
       stopSources();
-
       const safeOffset = Math.max(0, Math.min(state.duration - 0.02, offsetSec));
       state.startOffset = safeOffset;
       state.startedAtCtx = audioCtx.currentTime;
+      playheadSongTime = safeOffset;
+      playheadCtxTime = audioCtx.currentTime;
       state.isPlaying = true;
 
-      src1 = audioCtx.createBufferSource();
-      src1.buffer = buffer1;
-      src1.playbackRate.value = state.playbackRate;
+      src1 = createWsolaPlayer(buffer1, safeOffset, () => state.playbackRate, (sec) => {
+        playheadSongTime = sec;
+        playheadCtxTime = audioCtx.currentTime;
+      });
       src1.connect(gTrack1);
-      src1.start(0, safeOffset);
 
       if (buffer2 && safeOffset < buffer2.duration - 0.02) {
-        src2 = audioCtx.createBufferSource();
-        src2.buffer = buffer2;
-        src2.playbackRate.value = state.playbackRate;
+        src2 = createWsolaPlayer(buffer2, safeOffset, () => state.playbackRate, null);
         src2.connect(gTrack2);
-        src2.start(0, safeOffset);
       }
 
       document.getElementById('btnPlay').textContent = '⏸';
@@ -2254,7 +2431,12 @@
       state.playbackRate = rate;
       document.getElementById('btnSpeed').textContent = `${rate}×`;
       document.querySelectorAll('.speed-opt').forEach(b => b.classList.toggle('btn-active-amber', Math.abs(parseFloat(b.dataset.rate) - rate) < 0.01));
-      if (state.isPlaying) startPlayback(getCurrentTime());
+      if (state.isPlaying) {
+        state.startOffset = getCurrentTime();
+        playheadSongTime = state.startOffset;
+        playheadCtxTime = audioCtx ? audioCtx.currentTime : 0;
+        if (src1 && src1.syncClock) src1.syncClock();
+      }
       if (!silent) scheduleAutoSave();
     }
 
